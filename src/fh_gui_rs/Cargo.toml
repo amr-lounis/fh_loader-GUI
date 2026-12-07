@@ -1,0 +1,26 @@
+[package]
+name = "fh_gui"
+version = "1.0.0"
+edition = "2024"
+description = "fh_loader GUI - Qualcomm QSaharaServer + fh_loader front end"
+
+[[bin]]
+name = "gui"            # gui.exe
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts"] }
+egui_extras = { version = "0.38.0", default-features = false }
+regex = "1.13.2"
+rfd = "0.18.0"
+roxmltree = "0.21.2"
+serde_json = "1.0.157"
+serialport = { version = "4.10.1", default-features = false }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Devices_Communication", "Win32_System_Pipes", "Win32_System_IO", "Win32_Security"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

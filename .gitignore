@@ -1,0 +1,18 @@
+# Partition dumps (may contain IMEI / personal data)
+*.img
+
+# Python
+__pycache__/
+*.pyc
+
+# Logs
+*.log
+work/
+
+# Loader database (319 MB) - uncomment to keep it out of git
+Loaders/
+*.bin
+
+*.exe
+# C tools built by src/build_c_tools.bat
+src/build/
