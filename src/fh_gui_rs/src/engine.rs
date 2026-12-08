@@ -27,6 +27,29 @@ pub enum Lvl {
 pub enum Msg {
     Log(String, Lvl),
     Progress(f32),
+    Transfer(Transfer),
+}
+
+/// Live state of a read / write, for the bottom bar.
+#[derive(Clone, Default)]
+pub struct Transfer {
+    pub file: String,
+    pub file_pct: f32, // < 0 = size not known
+    pub done: usize,   // files finished
+    pub total: usize,  // 0 = not known
+    pub speed: f64,    // bytes per second
+}
+
+/// Files of one fh_loader run in the order it handles them: (name, bytes). fh_loader keeps the order of
+/// <read> / <program> (it only moves configure / erase / patch / power).
+pub type Plan = Vec<(String, u64)>;
+
+/// Bytes the process has read (port for <read>, image file for <program>): the data moved so far.
+/// Its output lines cannot tell this: fh_loader's stdout is buffered when it is a pipe.
+fn io_bytes(handle: usize) -> u64 {
+    use windows_sys::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
+    let mut c: IO_COUNTERS = unsafe { std::mem::zeroed() };
+    if unsafe { GetProcessIoCounters(handle as _, &mut c) } != 0 { c.ReadTransferCount } else { 0 }
 }
 
 pub type Sink = Arc<dyn Fn(Msg) + Send + Sync>;
@@ -37,7 +60,7 @@ pub const CRITICAL: &[&str] = &["modemst1", "modemst2", "fsg", "fsc", "persist",
 static SHOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(
     r"(?i)TARGET SAID|ERROR|Sahara protocol|transferred successfully|<program> FILE|<read> \(|Finished|\{SUCCESS\}|Could not|Failed|percent files").unwrap());
 static PCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"percent files transferred\s+([\d.]+)%").unwrap());
-static ONE_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{<program> FILE:|<read> \(").unwrap());
+static PROGRAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<program\b[^>]*>").unwrap());
 static STAMP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d\d:\d\d:\d\d: (INFO: )?").unwrap());
 static JUNK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[=_|\\/ ()`',.-]*$").unwrap());
 static ERRS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ERROR|FAIL|Could not|NAK").unwrap());
@@ -121,7 +144,7 @@ impl Engine {
     }
 
     /// Run QSaharaServer / fh_loader, show the useful lines, return (exit code, all output lines).
-    pub fn tool(&self, exe: &Path, args: &[String], cwd: Option<&Path>, total_files: usize) -> (i32, Vec<String>) {
+    pub fn tool(&self, exe: &Path, args: &[String], cwd: Option<&Path>, plan: &[(String, u64)]) -> (i32, Vec<String>) {
         let line = format!("> {} {}", file_name(exe), args.join(" "));
         self.say(&line.chars().take(300).collect::<String>(), Lvl::Dim);
         let mut full: Vec<String> = self.runner.clone();
@@ -146,15 +169,16 @@ impl Engine {
                 return (-1, vec![]);
             }
         };
-        let (mut lines, mut done, mut pending) = (Vec::new(), 0usize, Vec::<u8>::new());
+        let (mut lines, mut pending) = (Vec::new(), Vec::<u8>::new());
         let mut buf = [0u8; 8192];
-        let handle = |raw: &[u8], lines: &mut Vec<String>, done: &mut usize| {
+        let proc = { use std::os::windows::io::AsRawHandle; child.as_raw_handle() as usize };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let handle = |raw: &[u8], lines: &mut Vec<String>| {
             let line: String = raw.iter().map(|&b| b as char).collect::<String>().trim_end().to_string(); // latin-1
-            if let Some(c) = PCT.captures(&line) {
-                self.progress(c[1].parse().unwrap_or(0.0));
-            } else if total_files > 0 && ONE_FILE.is_match(&line) {
-                *done += 1;
-                self.progress(100.0 * (*done - 1) as f32 / total_files as f32);
+            if plan.is_empty() {
+                if let Some(c) = PCT.captures(&line) {
+                    self.progress(c[1].parse().unwrap_or(0.0));
+                }
             }
             if self.show_all || SHOW.is_match(&line) {
                 let text = STAMP.replace(&line, "").trim().to_string();
@@ -165,40 +189,78 @@ impl Engine {
             }
             lines.push(line);
         };
-        loop {
-            let n = reader.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                break;
+        std::thread::scope(|sc| {
+            // every 250 ms: which file, its %, files done, speed (bytes moved in the last 2 s) -> bottom bar
+            sc.spawn(|| {
+                let total: u64 = plan.iter().map(|f| f.1).sum();
+                let base = io_bytes(proc);
+                let mut samples = std::collections::VecDeque::<(std::time::Instant, u64)>::new();
+                while !plan.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let stopping = stop.load(std::sync::atomic::Ordering::Relaxed);
+                    let now = std::time::Instant::now();
+                    let moved = io_bytes(proc).saturating_sub(base);
+                    samples.push_back((now, moved));
+                    while samples.len() > 2 && now.duration_since(samples[0].0).as_secs_f64() > 2.0 {
+                        samples.pop_front();
+                    }
+                    let (t0, m0) = samples[0];
+                    let secs = now.duration_since(t0).as_secs_f64();
+                    let speed = if secs > 0.0 { moved.saturating_sub(m0) as f64 / secs } else { 0.0 };
+                    let (mut done, mut before) = (0usize, 0u64);
+                    while done < plan.len() && before + plan[done].1 <= moved {
+                        before += plan[done].1;
+                        done += 1;
+                    }
+                    let (file, file_pct) = match plan.get(done) {
+                        Some((n, size)) => (n.clone(), (100.0 * (moved - before) as f64 / (*size).max(1) as f64) as f32),
+                        None => (plan[plan.len() - 1].0.clone(), 100.0),
+                    };
+                    if total > 0 {
+                        self.progress((100.0 * moved.min(total) as f64 / total as f64) as f32);
+                    }
+                    (self.sink)(Msg::Transfer(Transfer { file, file_pct, done, total: plan.len(), speed }));
+                    if stopping {
+                        break;
+                    }
+                }
+            });
+            loop {
+                let n = reader.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                pending.extend_from_slice(&buf[..n]);
+                while let Some(i) = pending.iter().position(|&b| b == b'\n') {
+                    let raw: Vec<u8> = pending.drain(..=i).collect();
+                    handle(&raw, &mut lines);
+                }
             }
-            pending.extend_from_slice(&buf[..n]);
-            while let Some(i) = pending.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = pending.drain(..=i).collect();
-                handle(&raw, &mut lines, &mut done);
+            if !pending.is_empty() {
+                let raw = std::mem::take(&mut pending);
+                handle(&raw, &mut lines);
             }
-        }
-        if !pending.is_empty() {
-            let raw = std::mem::take(&mut pending);
-            handle(&raw, &mut lines, &mut done);
-        }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
         let rc = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
         let _ = std::fs::write(self.work.join("last_tool_output.txt"), format!("{}\n{}", full.join(" "), lines.join("\n")));
         (rc, lines)
     }
 
-    pub fn fh(&self, args: &[String], cwd: Option<&Path>, total_files: usize, memory: Option<&str>) -> (i32, Vec<String>) {
+    pub fn fh(&self, args: &[String], cwd: Option<&Path>, plan: &[(String, u64)], memory: Option<&str>) -> (i32, Vec<String>) {
         let mut a = vec![format!("--port={}", port_path(&self.port)), format!("--memoryname={}", memory.unwrap_or(&self.memory)),
                          "--noprompt".into(), "--zlpawarehost=1".into()];
         a.extend(args.iter().cloned());
-        self.tool(&self.fh_loader(), &a, cwd, total_files)
+        self.tool(&self.fh_loader(), &a, cwd, plan)
     }
 
     /// Write an XML of commands to the work folder and send it with fh_loader.
-    pub fn fh_xml(&self, body: &str, name: &str, args: &[String], cwd: Option<&Path>, total_files: usize) -> R<Vec<String>> {
+    pub fn fh_xml(&self, body: &str, name: &str, args: &[String], cwd: Option<&Path>, plan: &[(String, u64)]) -> R<Vec<String>> {
         let path = self.work.join(name);
         std::fs::write(&path, format!("<?xml version=\"1.0\" ?>\n<data>\n{body}</data>\n")).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut a = vec![format!("--sendxml={}", path.display())];
         a.extend(args.iter().cloned());
-        let (rc, lines) = self.fh(&a, cwd, total_files, None);
+        let (rc, lines) = self.fh(&a, cwd, plan, None);
         if rc != 0 {
             let said = lines.iter().filter_map(|l| l.split_once("TARGET SAID:").map(|x| x.1.trim().trim_matches(|c| c == ' ' || c == '\'').to_string())).last();
             return Err(format!("{}  (details: work\\last_tool_output.txt)", said.unwrap_or("fh_loader returned an error".into())));
@@ -213,7 +275,7 @@ impl Engine {
             Some(l) => {
                 dev.loader = file_name(l);
                 let (rc, _) = self.tool(&self.sahara(), &["-p".into(), port_path(&self.port), "-s".into(),
-                                                         format!("13:{}", l.display())], None, 0);
+                                                         format!("13:{}", l.display())], None, &[]);
                 if rc == 0 {
                     self.say("Loader sent. Phone is in Firehose mode.", Lvl::Ok);
                 } else {
@@ -236,7 +298,7 @@ impl Engine {
         let mems: Vec<&str> = if mem_choice == "ufs" || mem_choice == "emmc" { vec![mem_choice] } else { vec!["ufs", "emmc"] };
         let mut found = None;
         for mem in mems {
-            let (rc, lines) = self.fh(&["--getstorageinfo=0".into()], None, 0, Some(mem));
+            let (rc, lines) = self.fh(&["--getstorageinfo=0".into()], None, &[], Some(mem));
             if rc == 0 {
                 found = Some((mem, lines));
                 break;
@@ -278,7 +340,7 @@ impl Engine {
         for l in 0..self.luns {
             let _ = std::fs::remove_file(self.work.join(format!("gpt_lun{l}.bin")));
         }
-        if let Err(e) = self.fh_xml(&body, "read_gpt.xml", &[], None, 0) {
+        if let Err(e) = self.fh_xml(&body, "read_gpt.xml", &[], None, &[]) {
             self.say(&format!("Not every LUN could be read ({e})."), Lvl::Dim);
         }
         let mut parts = Vec::new();
@@ -292,7 +354,7 @@ impl Engine {
             if need > d.len() {
                 // bigger table: read it again in full
                 let n = (need as u64).div_ceil(s);
-                if self.fh_xml(&read(l, n), "read_gpt_big.xml", &[], None, 0).is_ok() {
+                if self.fh_xml(&read(l, n), "read_gpt_big.xml", &[], None, &[]).is_ok() {
                     d = std::fs::read(&path).unwrap_or(d);
                     p = flash::parse_gpt(&d, s as usize, l).map(|x| x.0).unwrap_or(p);
                 }
@@ -309,13 +371,14 @@ impl Engine {
     // ------------------------------------------------------------ partitions
     pub fn read_parts(&self, names: &[String], out: &Path) -> R<()> {
         let s = self.s;
-        let mut body = String::new();
+        let (mut body, mut plan) = (String::new(), Plan::new());
         for n in names {
             let p = self.part(n)?;
+            plan.push((format!("{n}.img"), p.count * s));
             body += &format!("  <read SECTOR_SIZE_IN_BYTES=\"{s}\" filename={} physical_partition_number=\"{}\" \
                 num_partition_sectors=\"{}\" start_sector=\"{}\" label={} />\n", q(&format!("{n}.img")), p.lun, p.count, p.first, q(n));
         }
-        self.fh_xml(&body, "read.xml", &[], Some(out), names.len())?;
+        self.fh_xml(&body, "read.xml", &[], Some(out), &plan)?;
         self.progress(100.0);
         self.say(&format!("{} partition(s) saved in {}", names.len(), out.display()), Lvl::Ok);
         Ok(())
@@ -353,19 +416,21 @@ impl Engine {
             return Err(format!("Nothing written:\n{}", bad.join("\n")));
         }
         let s = self.s;
-        let (mut folders, mut body) = (Vec::<String>::new(), String::new());
+        let (mut folders, mut body, mut plan) = (Vec::<String>::new(), String::new(), Plan::new());
         for (name, path) in jobs {
             let p = self.part(name)?;
             let dir = path.parent().unwrap_or(Path::new(".")).to_string_lossy().into_owned();
             if !folders.contains(&dir) {
                 folders.push(dir);
             }
-            let n = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0).div_ceil(s);
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            plan.push((file_name(path), size));
+            let n = size.div_ceil(s);
             body += &format!("  <program SECTOR_SIZE_IN_BYTES=\"{s}\" filename={} physical_partition_number=\"{}\" \
                 num_partition_sectors=\"{n}\" start_sector=\"{}\" label={} />\n", q(&file_name(path)), p.lun, p.first, q(name));
         }
         self.fh_xml(&body, "write.xml", &[format!("--search_path={}", folders.join(",")), "--showpercentagecomplete".into()],
-                    None, jobs.len())?;
+                    None, &plan)?;
         self.progress(100.0);
         self.say(&format!("{} partition(s) written.", jobs.len()), Lvl::Ok);
         Ok(())
@@ -393,7 +458,7 @@ impl Engine {
             body += &format!("  <erase SECTOR_SIZE_IN_BYTES=\"{s}\" physical_partition_number=\"{}\" \
                 num_partition_sectors=\"{}\" start_sector=\"{}\" label={} />\n", p.lun, p.count, p.first, q(n));
         }
-        self.fh_xml(&body, "erase.xml", &[], None, 0)?;
+        self.fh_xml(&body, "erase.xml", &[], None, &[])?;
         self.progress(100.0);
         self.say(&format!("{} partition(s) erased.", names.len()), Lvl::Ok);
         Ok(())
@@ -402,7 +467,7 @@ impl Engine {
     pub fn read_sectors(&self, lun: u64, start: u64, count: u64, file: &Path) -> R<()> {
         let body = format!("  <read SECTOR_SIZE_IN_BYTES=\"{}\" filename={} physical_partition_number=\"{lun}\" \
             num_partition_sectors=\"{count}\" start_sector=\"{start}\" />\n", self.s, q(&file_name(file)));
-        self.fh_xml(&body, "read_sectors.xml", &[], file.parent(), 0)?;
+        self.fh_xml(&body, "read_sectors.xml", &[], file.parent(), &[(file_name(file), count * self.s)])?;
         self.progress(100.0);
         self.say(&format!("Saved {}", file.display()), Lvl::Ok);
         Ok(())
@@ -411,7 +476,7 @@ impl Engine {
     pub fn send_xml(&self, f: &Path) -> R<()> {
         let dir = f.parent().unwrap_or(Path::new("."));
         let (rc, _) = self.fh(&[format!("--sendxml={}", f.display()), format!("--search_path={}", dir.display()),
-                                "--showpercentagecomplete".into()], Some(dir), 0, None);
+                                "--showpercentagecomplete".into()], Some(dir), &[], None);
         if rc != 0 {
             return Err("fh_loader returned an error (details: work\\last_tool_output.txt)".into());
         }
@@ -420,7 +485,7 @@ impl Engine {
     }
 
     pub fn power(&self, mode: &str) -> R<()> {
-        self.fh_xml(&format!("  <power value=\"{mode}\" />\n"), "power.xml", &[], None, 0)?;
+        self.fh_xml(&format!("  <power value=\"{mode}\" />\n"), "power.xml", &[], None, &[])?;
         self.say(if mode == "reset_to_edl" { "Done. Press CONNECT again when the phone is back in EDL mode." } else { "Done." },
                  Lvl::Ok);
         Ok(())
@@ -479,7 +544,8 @@ impl Engine {
             if reset {
                 args.push("--reset".into());
             }
-            Ok(self.fh(&args, None, 0, None))
+            let plan = flash_plan_files(&send, &[pieces.as_path(), folder.as_path()], self.s);
+            Ok(self.fh(&args, None, &plan, None))
         };
         let result = run();
         let _ = std::fs::remove_dir_all(&pieces);
@@ -495,4 +561,24 @@ impl Engine {
         self.say(&format!("Flash done.{}", if reset { " The phone reboots now." } else { "" }), Lvl::Ok);
         Ok(())
     }
+}
+
+/// (file, bytes) of every <program> with a file, in order, for the progress bar. Files are looked up like
+/// fh_loader does (--search_path); bytes = what fh_loader reads from the file.
+fn flash_plan_files(xmls: &[PathBuf], search: &[&Path], s: u64) -> Plan {
+    let attr = |tag: &str, k: &str| Regex::new(&format!(r#"\b{k}="([^"]*)""#)).unwrap().captures(tag).map(|c| c[1].to_string());
+    let mut plan = Plan::new();
+    for x in xmls {
+        let Ok(text) = std::fs::read_to_string(x) else { continue };
+        for m in PROGRAM.find_iter(&text) {
+            let tag = m.as_str();
+            let Some(name) = attr(tag, "filename").filter(|n| !n.is_empty()) else { continue };
+            let Some(size) = search.iter().find_map(|d| std::fs::metadata(d.join(&name)).ok()).map(|m| m.len()) else { continue };
+            let skip = attr(tag, "file_sector_offset").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * s;
+            let max = attr(tag, "num_partition_sectors").and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0).map(|n| n * s);
+            let bytes = size.saturating_sub(skip);
+            plan.push((name, max.map_or(bytes, |m| bytes.min(m))));
+        }
+    }
+    plan
 }

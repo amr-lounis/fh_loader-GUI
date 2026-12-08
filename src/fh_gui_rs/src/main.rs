@@ -124,6 +124,7 @@ struct App {
     files: HashMap<String, PathBuf>,
     log: Vec<(String, Lvl)>,
     progress: f32,
+    xfer: Option<engine::Transfer>, // file %, files, speed of the running read / write
     full_log: bool,
     reset_after_flash: bool,
     readsec: Option<String>, // "Read sectors" dialog text
@@ -147,7 +148,7 @@ impl App {
         let reset_after_flash = false;
         let mut app = App { eng, rx, tx, cfg, ports: vec![], port: String::new(), memory, connected: false,
                             busy: false, dev: Device::default(), checked: HashSet::new(), files: HashMap::new(), log: vec![],
-                            progress: 0.0, full_log: false, reset_after_flash, readsec: None };
+                            progress: 0.0, xfer: None, full_log: false, reset_after_flash, readsec: None };
         app.refresh_ports();
         app.say("Ready. Put the phone in EDL mode (Vol+ and Vol-, plug USB), press CONNECT.", Lvl::Dim);
         let tools = app.eng.here.display().to_string();
@@ -207,6 +208,7 @@ impl App {
         }
         self.busy = true;
         self.progress = 0.0;
+        self.xfer = None;
         self.eng.show_all = self.full_log;
         self.say(&format!("── {title} ──"), Lvl::Acc);
         let eng = self.eng.clone();
@@ -375,6 +377,7 @@ impl App {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Event::Msg(Msg::Log(t, l)) => self.say(&t, l),
+                Event::Msg(Msg::Transfer(t)) => self.xfer = Some(t),
                 Event::Msg(Msg::Progress(p)) => {
                     if p >= 0.0 {
                         self.progress = p;
@@ -633,7 +636,13 @@ impl eframe::App for App {
         egui::Panel::bottom("progress").frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(12, 6))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.full_log, RichText::new("full fh_loader output").color(DIM));
-                ui.add(egui::ProgressBar::new(self.progress / 100.0).fill(ACCENT).text(format!("{:.0}%", self.progress)));
+                let mut text = format!("{:.0}%", self.progress);
+                if let Some(t) = &self.xfer {
+                    let file = if t.file_pct >= 0.0 { format!("{}  {:.0}%", t.file, t.file_pct) } else { t.file.clone() };
+                    let files = if t.total > 0 { format!("{} / {} files", t.done, t.total) } else { format!("{} file(s) done", t.done) };
+                    text += &format!("     ·     {file}     ·     {files}     ·     {}/s", engine::size_text(t.speed as u64));
+                }
+                ui.add(egui::ProgressBar::new(self.progress / 100.0).fill(ACCENT).text(text));
             });
         });
         egui::Panel::left("side").exact_size(280.0).resizable(false)
@@ -714,8 +723,11 @@ fn cli(args: Vec<String>) -> i32 {
         }
     }
     let sink: engine::Sink = Arc::new(|m| {
-        if let Msg::Log(t, l) = m {
-            println!("{}{t}", match l { Lvl::Ok => "[ok] ", Lvl::Err => "[err] ", Lvl::Dim => "[dim] ", _ => "" });
+        match m {
+            Msg::Log(t, l) => println!("{}{t}", match l { Lvl::Ok => "[ok] ", Lvl::Err => "[err] ", Lvl::Dim => "[dim] ", _ => "" }),
+            Msg::Transfer(t) => println!("[xfer] {} {:.0}% {}/{} files {}/s", t.file, t.file_pct, t.done, t.total,
+                                         size_text(t.speed as u64)),
+            Msg::Progress(_) => {}
         }
     });
     let here = here();
